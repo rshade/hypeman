@@ -375,6 +375,16 @@ func (m *manager) supportsSnapshotBaseReuse(hvType hypervisor.Type) bool {
 	return caps.SupportsSnapshotBaseReuse
 }
 
+// canPrepareForkConcurrently reports whether a fork of this source can be
+// prepared under the read lock. A source whose hypervisor exited on its own
+// needs reclaimExitedHypervisor first, which takes the exclusive lock.
+func (m *manager) canPrepareForkConcurrently(meta *metadata, state State) bool {
+	if state != StateStopped && state != StateStandby {
+		return false
+	}
+	return m.supportsConcurrentForkPrepare(meta.HypervisorType) && !hasExitedHypervisorLeftovers(&meta.StoredMetadata)
+}
+
 func (m *manager) supportsConcurrentForkPrepare(hvType hypervisor.Type) bool {
 	caps, ok := hypervisor.CapabilitiesForType(hvType)
 	if !ok {
@@ -512,7 +522,7 @@ func (m *manager) ForkInstance(ctx context.Context, id string, req ForkInstanceR
 	if meta, err := m.loadMetadata(id); err == nil {
 		source := m.toInstance(ctx, meta)
 		sourceState = source.State
-		useReadLock = m.supportsConcurrentForkPrepare(meta.HypervisorType) && (source.State == StateStopped || source.State == StateStandby)
+		useReadLock = m.canPrepareForkConcurrently(meta, source.State)
 	}
 	lock.RUnlock()
 
@@ -528,7 +538,7 @@ func (m *manager) ForkInstance(ctx context.Context, id string, req ForkInstanceR
 		if meta, loadErr := m.loadMetadata(id); loadErr == nil {
 			source := m.toInstance(ctx, meta)
 			sourceState = source.State
-			useReadLock = m.supportsConcurrentForkPrepare(meta.HypervisorType) && (source.State == StateStopped || source.State == StateStandby)
+			useReadLock = m.canPrepareForkConcurrently(meta, source.State)
 		} else {
 			useReadLock = false
 		}

@@ -387,6 +387,12 @@ type Capabilities struct {
 	// on-disk base across restore/standby cycles.
 	SupportsSnapshotBaseReuse bool
 
+	// LeavesSocketOnExit means the VMM process can exit without removing its
+	// API socket, as Firecracker does when the guest resets. A socket that
+	// refuses connections, with its recorded process gone, is then read as an
+	// exited VMM rather than an unknown state.
+	LeavesSocketOnExit bool
+
 	// RequiresHostSnapshotVersion means memory snapshots are tied to the
 	// currently installed host binary; the backend cannot launch a historical
 	// version selected from instance metadata. Generic lifecycle code therefore

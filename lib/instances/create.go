@@ -1061,13 +1061,19 @@ func resolveCreateKernelVersion(imageInfo *images.Image, defaultKernel system.Ke
 
 // kernelArgs returns the kernel command line arguments for the given hypervisor type.
 // vz uses hvc0 (virtio console), all others use ttyS0 (serial port).
+// Firecracker guests also reboot through the keyboard controller.
 func (m *manager) kernelArgs(hvType hypervisor.Type) string {
-	console := "console=ttyS0"
-	if hvType == hypervisor.TypeVZ {
-		console = "console=hvc0"
+	base := "console=ttyS0"
+	switch hvType {
+	case hypervisor.TypeVZ:
+		base = "console=hvc0"
+	case hypervisor.TypeFirecracker:
+		// Firecracker has no power-off device on x86. init restarts through
+		// the i8042 keyboard controller instead, which makes Firecracker exit.
+		base += " reboot=k"
 	}
 	policyArgs := strings.Join(m.guestMemoryPolicy.KernelArgs(), " ")
-	return guestmemory.MergeKernelArgs(console, policyArgs)
+	return guestmemory.MergeKernelArgs(base, policyArgs)
 }
 
 func (m *manager) guestMemoryConfig() hypervisor.GuestMemoryConfig {

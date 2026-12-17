@@ -65,3 +65,9 @@ func TestFirecrackerAvailabilityTracksBinaryOverride(t *testing.T) {
 	require.NoError(t, rt.LaunchErr)
 	require.True(t, rt.Available(), "a valid binary override must restore availability without a restart")
 }
+
+// Firecracker leaves its API socket when it exits, which is how Hypeman tells
+// an exited VMM from an unknown state.
+func TestRegisteredFirecrackerLeavesSocketOnExit(t *testing.T) {
+	require.True(t, registeredFirecracker(t).Capabilities.LeavesSocketOnExit)
+}

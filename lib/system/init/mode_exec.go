@@ -37,8 +37,7 @@ func runExecMode(log *Logger, cfg *vmconfig.Config) {
 	if err := installEgressProxyCA(log, cfg); err != nil {
 		log.Error("hypeman-init:egress-proxy", "egress proxy CA certificate setup failed", err)
 		log.Info("hypeman-init:entrypoint", formatExitSentinel(78, fmt.Sprintf("egress proxy CA certificate setup failed: %v", err)))
-		syscall.Sync()
-		syscall.Reboot(syscall.LINUX_REBOOT_CMD_POWER_OFF)
+		shutdownVM()
 	}
 
 	// Set up environment
@@ -58,8 +57,7 @@ func runExecMode(log *Logger, cfg *vmconfig.Config) {
 		readyPipeReader, readyPipeWriter, err := os.Pipe()
 		if err != nil {
 			log.Error("hypeman-init:setup", "failed to create guest-agent readiness pipe", err)
-			syscall.Sync()
-			syscall.Reboot(syscall.LINUX_REBOOT_CMD_POWER_OFF)
+			shutdownVM()
 		}
 
 		log.Info("hypeman-init:setup", "starting guest-agent in background")
@@ -76,8 +74,7 @@ func runExecMode(log *Logger, cfg *vmconfig.Config) {
 			_ = readyPipeReader.Close()
 			_ = readyPipeWriter.Close()
 			log.Error("hypeman-init:setup", "failed to start guest-agent", err)
-			syscall.Sync()
-			syscall.Reboot(syscall.LINUX_REBOOT_CMD_POWER_OFF)
+			shutdownVM()
 		}
 		_ = readyPipeWriter.Close()
 
@@ -94,8 +91,7 @@ func runExecMode(log *Logger, cfg *vmconfig.Config) {
 		if err := waitForGuestAgentReady(readyPipeReader, guestAgentReadyTimeout, agentExited); err != nil {
 			_ = readyPipeReader.Close()
 			log.Error("hypeman-init:setup", "guest-agent readiness gate failed; not launching entrypoint", err)
-			syscall.Sync()
-			syscall.Reboot(syscall.LINUX_REBOOT_CMD_POWER_OFF)
+			shutdownVM()
 		}
 		_ = readyPipeReader.Close()
 	}
@@ -190,11 +186,7 @@ func runExecMode(log *Logger, cfg *vmconfig.Config) {
 	// discovers the VM has stopped (socket gone -> Stopped state).
 	log.Info("hypeman-init:entrypoint", formatExitSentinel(exitCode, exitMsg))
 
-	// Clean shutdown: use reboot(POWER_OFF) instead of syscall.Exit to avoid
-	// kernel panic ("Attempted to kill init!"). This cleanly terminates the VM
-	// and causes the hypervisor process to exit on the host.
-	syscall.Sync()
-	syscall.Reboot(syscall.LINUX_REBOOT_CMD_POWER_OFF)
+	shutdownVM()
 }
 
 // describeExitCode returns a human-readable description of an exit code.

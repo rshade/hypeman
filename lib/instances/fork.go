@@ -227,6 +227,11 @@ func (m *manager) forkInstanceFromStoppedOrStandby(ctx context.Context, id strin
 	default:
 		return nil, false, fmt.Errorf("%w: cannot fork from state %s (must be Stopped or Standby)", ErrInvalidState, source.State)
 	}
+	if source.State == StateStopped {
+		// ForkInstance holds the exclusive lock whenever leftovers exist, so
+		// under its read lock this finds nothing to do.
+		m.reclaimExitedHypervisor(ctx, stored)
+	}
 	if !supportValidated {
 		if err := m.validateForkSupport(ctx, stored.HypervisorType); err != nil {
 			return nil, false, err

@@ -68,6 +68,7 @@ func capabilities() hypervisor.Capabilities {
 		SupportsGracefulVMMShutdown:   false,
 		SupportsSnapshotBaseReuse:     true,
 		SupportsConcurrentForkPrepare: true,
+		LeavesSocketOnExit:            true,
 	}
 }
 

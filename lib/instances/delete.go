@@ -143,6 +143,10 @@ func (m *manager) deleteInstanceWithOptions(
 		}
 	}
 
+	if inst.State == StateStopped {
+		m.reclaimExitedHypervisor(ctx, stored)
+	}
+
 	// The VMM is gone. Drop what the hypervisor cached for it, and close the
 	// guest-agent connection that the graceful shutdown RPC opened again after
 	// step 3. Both would otherwise stay for the life of the process.

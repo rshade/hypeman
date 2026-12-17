@@ -99,6 +99,9 @@ func (m *manager) deriveStateWithOptions(ctx context.Context, stored *StoredMeta
 		if macOSShimGone(stored, err) {
 			return m.macOSStateWithoutShim(stored)
 		}
+		if hypervisorExited(stored, err) {
+			return m.exitedHypervisorState(stored)
+		}
 		if err != nil {
 			// Failed to create client - this is unexpected if socket exists
 			errMsg := fmt.Sprintf("failed to create hypervisor client: %v", err)
@@ -115,6 +118,9 @@ func (m *manager) deriveStateWithOptions(ctx context.Context, stored *StoredMeta
 		cancel()
 		if macOSShimGone(stored, err) {
 			return m.macOSStateWithoutShim(stored)
+		}
+		if hypervisorExited(stored, err) {
+			return m.exitedHypervisorState(stored)
 		}
 		if err != nil {
 			// Socket exists but hypervisor query failed or timed out. The API

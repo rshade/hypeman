@@ -65,3 +65,8 @@ func TestGetTargetGuestMemoryBytesUsesWarmCacheBeforeVMInfo(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(384), target)
 }
+
+// Cloud Hypervisor removes its sockets when it exits.
+func TestCapabilitiesDoNotLeaveSocketOnExit(t *testing.T) {
+	assert.False(t, capabilities().LeavesSocketOnExit)
+}

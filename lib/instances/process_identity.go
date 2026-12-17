@@ -289,3 +289,32 @@ func processStartTime(pid int) uint64 {
 	}
 	return startTime
 }
+
+// hypervisorProcessGone reports whether the recorded hypervisor process is
+// provably gone: dead, or its PID now belongs to a process from another boot
+// or with another start time. It reads /proc only, unlike
+// resolveLiveHypervisorPID, so it is cheap enough for state derivation. With
+// no recorded process there is no proof, so it reports false.
+func hypervisorProcessGone(id HypervisorProcessIdentity) bool {
+	if id.HypervisorPID == nil {
+		return false
+	}
+	pid := *id.HypervisorPID
+	if !ProcessExists(pid) {
+		return true
+	}
+	bootID := hostBootID()
+	if id.HypervisorBootID == "" || bootID == "" {
+		return false
+	}
+	if id.HypervisorBootID != bootID {
+		return true
+	}
+	return startTimeMismatch(id.HypervisorStartTime, processStartTime(pid))
+}
+
+// startTimeMismatch reports whether a process's start time proves it is not
+// the recorded one. Zero means unknown on either side, which proves nothing.
+func startTimeMismatch(recorded, current uint64) bool {
+	return recorded != 0 && current != 0 && recorded != current
+}
