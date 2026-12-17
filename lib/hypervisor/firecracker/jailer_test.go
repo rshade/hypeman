@@ -110,6 +110,15 @@ func TestJailRootFollowsResolvedFirecrackerBinary(t *testing.T) {
 	assert.Contains(t, jl.args(), target)
 }
 
+func TestJailLaunchArgsPassFirecrackerArgsLast(t *testing.T) {
+	fcBinary := writeFile(t, filepath.Join(t.TempDir(), "firecracker"), "fc")
+	jl, err := newJailLaunch(filepath.Join(t.TempDir(), "fc.sock"), fcBinary, "/usr/bin/jailer", jailInputs{}, JailerConfig{})
+	require.NoError(t, err)
+
+	args := jl.args("--level", "Warning")
+	assert.Equal(t, []string{"--", "--api-sock", "/api.sock", "--level", "Warning"}, args[len(args)-5:])
+}
+
 func TestResolveJailerPathNeedsOverrideWithCustomFirecracker(t *testing.T) {
 	SetCustomBinaryPath(writeFile(t, filepath.Join(t.TempDir(), "firecracker"), "fc"))
 	t.Cleanup(func() { SetCustomBinaryPath("") })
