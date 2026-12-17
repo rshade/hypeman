@@ -253,8 +253,8 @@ func makeJailStage(root string, uid, gid int) (string, error) {
 }
 
 // args returns the jailer command line. Arguments after "--" go to firecracker.
-func (jl *jailLaunch) args() []string {
-	return []string{
+func (jl *jailLaunch) args(fcArgs ...string) []string {
+	args := []string{
 		"--id", jailerID,
 		"--exec-file", jl.fcBinary,
 		"--uid", strconv.Itoa(jl.uid),
@@ -262,6 +262,7 @@ func (jl *jailLaunch) args() []string {
 		"--chroot-base-dir", filepath.Join(jl.instanceDir, paths.InstanceJailDirName),
 		"--", "--api-sock", "/" + jailedAPISocket,
 	}
+	return append(args, fcArgs...)
 }
 
 // linkIntoJail hardlinks src into the jail at dst, which must not exist. Hardlinks

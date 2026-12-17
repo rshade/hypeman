@@ -17,6 +17,24 @@ Like Cloud Hypervisor, Firecracker binaries are embedded and extracted into `dat
 
 Multiple versions are embedded so snapshots can be restored with the Firecracker version recorded in their instance metadata. `defaultVersion` in `binaries.go` controls the version used for new instances; changing it does not migrate running or standby instances.
 
+## Console output
+
+A booted VM writes its serial console to the instance's `logs/app.log` through
+`PUT /serial`. A restore cannot do the same: firecracker opens a serial path
+without `O_APPEND`, so it would overwrite the output from before the snapshot,
+starting at byte 0. With no serial path, firecracker writes the console to its
+stdout, so a restore starts firecracker with stdout on `app.log`, opened for
+append.
+
+Firecracker's own log also goes to stdout, so a restore runs firecracker with
+`--level Warning`: its warnings and errors appear in `app.log`, and its info
+lines are dropped. Its stderr still goes to `vmm.log`.
+
+A jailed VM's `app.log` is a link to `serial.log` in the jail, whose root the
+jailed user owns. A restore opens that file directly instead, without following
+a link, and refuses anything but a regular file with one link, so the jailed
+process cannot point the console at a host file.
+
 ## Jailer (optional, prototype)
 
 `hypervisor.firecracker_jailer.enabled` runs each VM's firecracker under the
