@@ -286,6 +286,8 @@ func (m *manager) forkInstanceFromStoppedOrStandby(ctx context.Context, id strin
 
 	now := time.Now().UTC()
 	forkMeta := cloneStoredMetadataWithoutPendingStandbyCompression(meta.StoredMetadata)
+	forkMeta.ImportID = ""
+	forkMeta.PendingNetworkReconfigure = false
 	forkMeta.Id = forkID
 	forkMeta.Name = req.Name
 	forkMeta.CreatedAt = now
@@ -484,9 +486,8 @@ func resolveForkTargetState(requested State, sourceState State) (State, error) {
 }
 
 func (m *manager) applyForkTargetState(ctx context.Context, forkID string, target State) (*Instance, error) {
-	lock := m.getInstanceLock(forkID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := m.lockPreemptingExports(forkID)
+	defer unlock()
 
 	returnWithReadiness := func(inst *Instance, err error, guestReady bool) (*Instance, error) {
 		if err != nil {
@@ -567,9 +568,8 @@ func forkReturnNeedsGuestAgentReady(inst *Instance, guestReady bool) bool {
 }
 
 func (m *manager) cleanupForkInstanceOnError(ctx context.Context, forkID string) error {
-	lock := m.getInstanceLock(forkID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := m.lockPreemptingExports(forkID)
+	defer unlock()
 
 	err := m.deleteInstance(ctx, forkID)
 	if err == nil || errors.Is(err, ErrNotFound) {
@@ -671,5 +671,6 @@ func cloneStoredMetadataWithoutPendingStandbyCompression(src StoredMetadata) Sto
 func cloneStoredMetadataForSnapshot(src StoredMetadata) StoredMetadata {
 	dst := cloneStoredMetadataWithoutPendingStandbyCompression(src)
 	dst.ExpiresAt = nil
+	dst.ImportID = ""
 	return dst
 }

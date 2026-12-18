@@ -229,6 +229,7 @@ func (m *manager) deleteInstanceWithOptions(
 		return fmt.Errorf("delete instance data: %w", err)
 	}
 	dataSpanEnd(nil)
+	m.removeStandbyImportRecord(id)
 
 	log.InfoContext(ctx, "instance deleted successfully", "instance_id", id)
 	return nil

@@ -2,8 +2,10 @@ package instances
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -45,6 +47,10 @@ type Manager interface {
 	StandbyInstance(ctx context.Context, id string, req StandbyInstanceRequest) (*Instance, error)
 	RestoreInstance(ctx context.Context, id string) (*Instance, error)
 	RestoreSnapshot(ctx context.Context, id string, snapshotID string, req RestoreSnapshotRequest) (*Instance, error)
+	// ExportStandby streams a Firecracker standby snapshot without deleting the source.
+	ExportStandby(ctx context.Context, id string, stream func(context.Context, StandbyStream) error) error
+	// ResolveInstanceIdentity looks up an instance without taking its lock.
+	ResolveInstanceIdentity(ctx context.Context, lookup string) (*Instance, error)
 	StopInstance(ctx context.Context, id string, req StopInstanceRequest) (*Instance, error)
 	StartInstance(ctx context.Context, id string, req StartInstanceRequest) (*Instance, error)
 	UpdateInstance(ctx context.Context, id string, req UpdateInstanceRequest) (*Instance, error)
@@ -86,6 +92,9 @@ type ResourceLimits struct {
 
 // ManagerConfig holds non-resource manager behavior settings.
 type ManagerConfig struct {
+	StandbyImportPeers                []string // peering.peers patterns; a source hostname must match one
+	StandbyImportAllowCPUMismatch     bool
+	StandbyPullTLS                    *tls.Config // client certificate and trusted peer CA for imports
 	MacOSOnly                         bool
 	MacOSGuestSubnet                  netip.Prefix // pool for macOS guest networks; zero uses DefaultMacOSGuestSubnet
 	LifecycleEventBufferSize          int
@@ -166,6 +175,9 @@ type manager struct {
 	limits                    ResourceLimits
 	resourceValidator         ResourceValidator // Optional validator for aggregate resource limits
 	instanceLocks             sync.Map          // map[string]*sync.RWMutex - per-instance locks
+	exportMu                  sync.Mutex
+	activeExports             map[string]context.CancelFunc
+	instanceMutations         map[string]int
 	forkMetadataMu            sync.Mutex
 	macOSBootMu               sync.Mutex // Serialize admission for preserved Mac identities.
 	macOSGuestSubnet          netip.Prefix
@@ -228,6 +240,11 @@ type manager struct {
 	vgpuReconcileInterval time.Duration
 
 	vfioTermGrace time.Duration
+
+	standbyImportPeers            []string
+	standbyImportAllowCPUMismatch bool
+	standbyPullClient             *http.Client
+	imports                       standbyImports
 
 	// Hypervisor support
 	vmStarters               map[hypervisor.Type]hypervisor.VMStarter
@@ -292,6 +309,11 @@ func NewManagerWithConfig(p *paths.Paths, imageManager images.Manager, systemMan
 		nativeCodecPaths:         make(map[string]string),
 		lifecycleEvents:          newLifecycleSubscribersWithBufferSize(managerConfig.LifecycleEventBufferSize),
 		guestAgentReadyProbe:     probeGuestAgentReady,
+
+		standbyImportPeers:            managerConfig.StandbyImportPeers,
+		standbyImportAllowCPUMismatch: managerConfig.StandbyImportAllowCPUMismatch,
+		standbyPullClient:             newStandbyPullClient(managerConfig.StandbyPullTLS),
+		imports:                       standbyImports{jobs: make(map[string]*standbyImportJob)},
 	}
 	m.deleteSnapshotFn = m.deleteSnapshot
 
@@ -393,7 +415,8 @@ func (m *manager) supportsConcurrentForkPrepare(hvType hypervisor.Type) bool {
 	return caps.SupportsConcurrentForkPrepare
 }
 
-// getInstanceLock returns or creates a lock for a specific instance
+// getInstanceLock returns the per-instance mutex. Writers must use the export
+// gate before taking it; see lockUnlessExporting and lockPreemptingExports.
 func (m *manager) getInstanceLock(id string) *sync.RWMutex {
 	lock, _ := m.loadOrStoreInstanceLock(id)
 	return lock
@@ -407,9 +430,11 @@ func (m *manager) loadOrStoreInstanceLock(id string) (*sync.RWMutex, bool) {
 // maybePersistExitInfo persists exit info to metadata under the instance write lock.
 // Called from read paths when in-memory exit info was parsed but not yet persisted.
 func (m *manager) maybePersistExitInfo(ctx context.Context, id string) {
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := m.lockUnlessExporting(id)
+	if err != nil {
+		return
+	}
+	defer unlock()
 	m.persistExitInfo(ctx, id)
 }
 
@@ -419,9 +444,11 @@ func (m *manager) maybePersistBootMarkers(ctx context.Context, id string) {
 		traceWithInstanceID(id),
 	)
 	defer span.End()
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := m.lockUnlessExporting(id)
+	if err != nil {
+		return
+	}
+	defer unlock()
 	m.persistBootMarkers(ctx, id)
 }
 
@@ -465,9 +492,8 @@ func (m *manager) DeleteInstance(ctx context.Context, id string) error {
 
 // DeleteInstanceWithOptions stops and deletes an instance with the supplied options.
 func (m *manager) DeleteInstanceWithOptions(ctx context.Context, id string, options DeleteInstanceOptions) error {
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := m.lockPreemptingExports(id)
+	defer unlock()
 
 	return m.deleteInstanceLockedWithOptions(ctx, id, options)
 }
@@ -500,9 +526,11 @@ func (m *manager) GetSnapshot(ctx context.Context, snapshotID string) (*Snapshot
 }
 
 func (m *manager) CreateSnapshot(ctx context.Context, id string, req CreateSnapshotRequest) (*Snapshot, error) {
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := m.lockUnlessExporting(id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	return m.createSnapshot(ctx, id, req)
 }
 
@@ -512,6 +540,11 @@ func (m *manager) DeleteSnapshot(ctx context.Context, snapshotID string) error {
 
 // ForkInstance creates a forked copy of an instance.
 func (m *manager) ForkInstance(ctx context.Context, id string, req ForkInstanceRequest) (*Instance, error) {
+	finish, err := m.admitInstanceMutation(id, false)
+	if err != nil {
+		return nil, err
+	}
+	defer finish()
 	lock := m.getInstanceLock(id)
 	useReadLock := false
 	var sourceState State
@@ -529,7 +562,6 @@ func (m *manager) ForkInstance(ctx context.Context, id string, req ForkInstanceR
 	var forked *Instance
 	var targetState State
 	var targetRestoreNeedsSourceLock bool
-	var err error
 	if useReadLock {
 		// State may have changed after the first probe. Re-load while holding
 		// the lock used by forkInstance, and only proceed under RLock if the
@@ -562,7 +594,7 @@ func (m *manager) ForkInstance(ctx context.Context, id string, req ForkInstanceR
 		// source write lock if Firecracker snapshot paths could not be rewritten
 		// and restore must temporarily alias the source data dir.
 		if useReadLock && sourceState == StateStandby && targetState == StateRunning && targetRestoreNeedsSourceLock {
-			inst, err = m.applyForkTargetStateWithSourceLock(ctx, lock, id, forked.Id, targetState)
+			inst, err = m.applyForkTargetStateWithSourceLock(ctx, id, forked.Id, targetState)
 		} else {
 			inst, err = m.applyForkTargetState(ctx, forked.Id, targetState)
 		}
@@ -577,9 +609,12 @@ func (m *manager) ForkInstance(ctx context.Context, id string, req ForkInstanceR
 	return inst, nil
 }
 
-func (m *manager) applyForkTargetStateWithSourceLock(ctx context.Context, lock *sync.RWMutex, sourceID, forkID string, target State) (*Instance, error) {
-	lock.Lock()
-	defer lock.Unlock()
+func (m *manager) applyForkTargetStateWithSourceLock(ctx context.Context, sourceID, forkID string, target State) (*Instance, error) {
+	unlock, err := m.lockUnlessExporting(sourceID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	sourceMeta, err := m.loadMetadata(sourceID)
 	if err != nil {
 		return nil, fmt.Errorf("reload source metadata before aliased fork restore: %w", err)
@@ -601,9 +636,11 @@ func (m *manager) ForkSnapshot(ctx context.Context, snapshotID string, req ForkS
 
 // StandbyInstance puts an instance in standby (pause, snapshot, delete VMM)
 func (m *manager) StandbyInstance(ctx context.Context, id string, req StandbyInstanceRequest) (*Instance, error) {
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := m.lockUnlessExporting(id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if !standbyRequestHasOptions(req) {
 		current, err := m.currentInstanceWithoutHydration(ctx, id)
 		if err != nil {
@@ -623,9 +660,8 @@ func (m *manager) StandbyInstance(ctx context.Context, id string, req StandbyIns
 
 // RestoreInstance restores an instance from standby
 func (m *manager) RestoreInstance(ctx context.Context, id string) (*Instance, error) {
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := m.lockPreemptingExports(id)
+	defer unlock()
 	current, err := m.currentInstanceWithoutHydration(ctx, id)
 	if err != nil {
 		return nil, err
@@ -681,9 +717,8 @@ func (m *manager) RestoreInstance(ctx context.Context, id string) (*Instance, er
 }
 
 func (m *manager) RestoreSnapshot(ctx context.Context, id string, snapshotID string, req RestoreSnapshotRequest) (*Instance, error) {
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := m.lockPreemptingExports(id)
+	defer unlock()
 	inst, err := m.restoreSnapshot(ctx, id, snapshotID, req)
 	if err == nil {
 		m.notifyLifecycleEvent(ctx, LifecycleEventRestore, inst)
@@ -693,9 +728,11 @@ func (m *manager) RestoreSnapshot(ctx context.Context, id string, snapshotID str
 
 // StopInstance stops a running instance, gracefully unless req.Force is set
 func (m *manager) StopInstance(ctx context.Context, id string, req StopInstanceRequest) (*Instance, error) {
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := m.lockUnlessExporting(id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	current, err := m.currentInstanceWithoutHydration(ctx, id)
 	if err != nil {
 		return nil, err
@@ -722,9 +759,11 @@ func (m *manager) StopInstance(ctx context.Context, id string, req StopInstanceR
 
 // StartInstance starts a stopped instance with optional command overrides
 func (m *manager) StartInstance(ctx context.Context, id string, req StartInstanceRequest) (*Instance, error) {
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := m.lockUnlessExporting(id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if err := m.clearRestartStatusLocked(ctx, id); err != nil {
 		return nil, err
 	}
@@ -771,9 +810,11 @@ func standbyRequestHasOptions(req StandbyInstanceRequest) bool {
 
 // UpdateInstance updates mutable properties of a running instance
 func (m *manager) UpdateInstance(ctx context.Context, id string, req UpdateInstanceRequest) (*Instance, error) {
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := m.lockUnlessExporting(id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	inst, err := m.updateInstance(ctx, id, req)
 	if err == nil {
 		m.notifyLifecycleEvent(ctx, LifecycleEventUpdate, inst)
